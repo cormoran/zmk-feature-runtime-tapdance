@@ -1,1 +1,2 @@
+s/.*\(PASS: runtime_tapdance_legacy_migration\).*/\1/p
 s/.*\(PASS: runtime_tapdance_public_events\).*/\1/p

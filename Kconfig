@@ -2,7 +2,6 @@ config ZMK_RUNTIME_TAPDANCE
     bool "Enable runtime tap dance"
     select SETTINGS
     select ZMK_CUSTOM_SETTINGS
-    select ZMK_CUSTOM_SETTINGS_ARRAY
     select ZMK_CUSTOM_SETTINGS_KEYSPACE
     select ZMK_BEHAVIOR_LOCAL_IDS
     select ZMK_BEHAVIOR_METADATA

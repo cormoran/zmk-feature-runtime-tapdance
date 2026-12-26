@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <zephyr/init.h>
+#include <zephyr/settings/settings.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/__assert.h>
@@ -67,6 +69,8 @@ static void interrupt(void) {
     position(3, false, 1);
 }
 
+#undef DOWN
+#undef UP
 #define DOWN(key) (((key) & 0xFFFF) | BIT(16))
 #define UP(key) ((key) & 0xFFFF)
 #define EXPECT(...)                                                                                \
@@ -143,10 +147,92 @@ static void verify_timer(struct k_work *work) {
 }
 K_WORK_DELAYABLE_DEFINE(timer_check_work, verify_timer);
 
+/* A raw v3 backend, including a stale record beyond the active array size.
+ * Record only persistence events needed to check migration ordering. */
+#define LEGACY_PATH "custom_settings/" ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID "/slots"
+static uint8_t old_slot[37];
+static bool old_deleted, size_deleted, new_saved, storage_full;
+static int32_t saved_next;
+
+static ssize_t read_old(void *arg, void *dst, size_t len) {
+    memcpy(dst, arg, len);
+    return len;
+}
+
+static int load_old(struct settings_store *cs, const struct settings_load_arg *arg) {
+    uint32_t size = 15;
+    if (!old_deleted) {
+        settings_call_set_handler(LEGACY_PATH "/14", sizeof(old_slot), read_old, old_slot, arg);
+        settings_call_set_handler(LEGACY_PATH "/15", sizeof(old_slot), read_old, old_slot, arg);
+    }
+    if (!size_deleted) {
+        settings_call_set_handler(LEGACY_PATH "/_size", sizeof(size), read_old, &size, arg);
+    }
+    return 0;
+}
+
+static int save_old(struct settings_store *cs, const char *name, const char *value, size_t len) {
+    if (!strcmp(name, LEGACY_PATH "/14") && !value) {
+        __ASSERT(new_saved, "legacy data erased before replacement");
+        old_deleted = true;
+    } else if (!strcmp(name, LEGACY_PATH "/_size") && !value) {
+        size_deleted = true;
+    } else if (strstr(name, "/next_id") && len == sizeof(saved_next)) {
+        memcpy(&saved_next, value, len);
+    } else if (strstr(name, "/tapdance/#") && value) {
+        __ASSERT(saved_next == 15, "IDs must be reserved before importing");
+        if (storage_full) {
+            return -ENOSPC;
+        }
+        new_saved = true;
+    }
+    return 0;
+}
+
+static const struct settings_store_itf legacy_itf = {.csi_load = load_old, .csi_save = save_old};
+static struct settings_store legacy_store = {.cs_itf = &legacy_itf};
+
+static void test_migration(uint32_t kp) {
+    settings_src_register(&legacy_store);
+    settings_dst_register(&legacy_store);
+    sys_put_le32(kp, old_slot + 1);
+    sys_put_le32(A, old_slot + 5);
+    sys_put_le32(kp, old_slot + 13);
+    sys_put_le32(B, old_slot + 17);
+
+    /* A failed upgrade leaves the old records available for a later boot. */
+    old_slot[0] = 99;
+    __ASSERT(settings_load_subtree(LEGACY_PATH) == 0, "load bad record");
+    __ASSERT(!old_deleted && !size_deleted && !new_saved, "reject unknown slot format");
+
+    old_slot[0] = 3;
+    storage_full = true;
+    __ASSERT(settings_load_subtree(LEGACY_PATH) == 0, "storage exhausted");
+    __ASSERT(!old_deleted && !size_deleted && !new_saved, "keep originals for retry");
+    __ASSERT(zmk_runtime_tapdance_used_count() == 0, "failed slot released");
+    storage_full = false;
+    __ASSERT(settings_load_subtree(LEGACY_PATH) == 0, "load old settings");
+    __ASSERT(new_saved && old_deleted && size_deleted, "migration cleanup");
+    struct zmk_runtime_tapdance_config cfg;
+    __ASSERT(zmk_runtime_tapdance_read(14, &cfg) == 0 && cfg.single_binding.param1 == A &&
+                 cfg.double_binding.param1 == B && cfg.triple_binding.behavior_id == 0,
+             "legacy keymap ID and bindings");
+    __ASSERT(zmk_runtime_tapdance_read(15, &cfg) == -ENOENT, "inactive slot ignored");
+    uint32_t id;
+    __ASSERT(zmk_runtime_tapdance_create("Next", false, &id) == 0 && id == 15, "next ID");
+    __ASSERT(zmk_runtime_tapdance_delete(id, false) == 0, "clear test entry");
+    __ASSERT(zmk_runtime_tapdance_delete(14, false) == 0, "clear migrated entry");
+    __ASSERT(zmk_custom_setting_reset(zmk_custom_setting_find(
+                 ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID, ZMK_RUNTIME_TAPDANCE_NEXT_ID_KEY)) == 0,
+             "clear ID counter");
+    LOG_INF("PASS: runtime_tapdance_legacy_migration");
+}
+
 static void run(struct k_work *work) {
     ARG_UNUSED(work);
     uint32_t kp = zmk_behavior_get_local_id("key_press");
     __ASSERT(kp && kp != UINT16_MAX, "key_press local id missing");
+    test_migration(kp);
     struct zmk_runtime_tapdance_config cfg = {
         .single_binding = {kp, A, 0},
         .double_binding = {kp, B, 0},
@@ -216,7 +302,10 @@ static void run(struct k_work *work) {
     position(0, false, 10);
     position(0, true, 10);
     EXPECT(DOWN(C));
+    __ASSERT(zmk_runtime_tapdance_set_binding(0, 3, &alternate, false) == 0, "edit held action");
     position(0, false, 10);
+    __ASSERT(zmk_runtime_tapdance_set_binding(0, 3, &cfg.triple_binding, false) == 0,
+             "restore held action");
     EXPECT(UP(C));
 
     position(0, true, 1);

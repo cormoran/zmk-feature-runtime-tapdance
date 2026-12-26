@@ -101,7 +101,10 @@ configured legacy slot `N` is copied to a named entry with the same ID `N` and
 name `Tapdance N`. Existing `&rtd N` bindings continue to refer to it. Empty
 legacy slots are skipped. Once all entries are migrated, the old array setting
 is erased. If the shared pool cannot hold the migration, the old setting is
-retained so migration can be retried after increasing the pool size.
+retained so migration can be retried after increasing the pool size. The
+old `slots` path is now used only for migration. It is no longer listed as
+an editable array in Custom Settings. If no other feature needs
+array settings, you can also set `CONFIG_ZMK_CUSTOM_SETTINGS_ARRAY=n`.
 
 ## Recognition rules
 

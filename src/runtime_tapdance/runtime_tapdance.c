@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <zephyr/kernel.h>
+#include <zephyr/settings/settings.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
@@ -21,16 +22,6 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define KEY_SIZE (sizeof(ZMK_RUNTIME_TAPDANCE_KEY_PREFIX) + 10)
 #define LEGACY_PACKED_SIZE 37
 BUILD_ASSERT(PACKED_SIZE <= CONFIG_ZMK_CUSTOM_SETTINGS_VALUE_MAX_SIZE);
-/* Keep the old array registered for one-way migration of pre-pool settings. */
-#define LEGACY_SLOT_DEFAULT(i, _) {.type = ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES, .size = 0}
-static const struct zmk_custom_setting_value legacy_defaults[COUNT] = {
-    LISTIFY(COUNT, LEGACY_SLOT_DEFAULT, (, ))};
-ZMK_CUSTOM_SETTING_ARRAY_DEFINE(runtime_tapdance_legacy_slots, ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID,
-                                "slots", ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES, COUNT, COUNT,
-                                legacy_defaults, ZMK_CUSTOM_SETTING_CONFIDENTIALITY_RPC_PUBLIC,
-                                ZMK_CUSTOM_SETTING_PERMISSION_UNSECURE,
-                                ZMK_CUSTOM_SETTING_PERMISSION_SECURE,
-                                ZMK_CUSTOM_SETTING_NO_CONSTRAINT);
 ZMK_CUSTOM_SETTING_KEYSPACE_DEFINE_WITH_POOL_SIZE(
     runtime_tapdances, ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID, ZMK_RUNTIME_TAPDANCE_KEY_PREFIX,
     ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES, PACKED_SIZE, KEY_SIZE, COUNT,
@@ -110,6 +101,16 @@ static const struct zmk_custom_setting *find_entry(uint32_t index) {
     return zmk_custom_setting_keyspace_find(&runtime_tapdances, key);
 }
 
+static int decode_bindings(const uint8_t *p, struct zmk_runtime_tapdance_config *config) {
+    config->single_binding = (struct zmk_custom_setting_behavior_value){
+        sys_get_le32(p), sys_get_le32(p + 4), sys_get_le32(p + 8)};
+    config->double_binding = (struct zmk_custom_setting_behavior_value){
+        sys_get_le32(p + 12), sys_get_le32(p + 16), sys_get_le32(p + 20)};
+    config->triple_binding = (struct zmk_custom_setting_behavior_value){
+        sys_get_le32(p + 24), sys_get_le32(p + 28), sys_get_le32(p + 32)};
+    return validate(config);
+}
+
 static int decode_entry(const struct zmk_custom_setting *entry,
                         struct zmk_runtime_tapdance_config *config, char *name, size_t name_size) {
     uint8_t packed[PACKED_SIZE];
@@ -131,13 +132,7 @@ static int decode_entry(const struct zmk_custom_setting *entry,
     }
     if (config) {
         const uint8_t *p = packed + 2 + packed[1];
-        config->single_binding = (struct zmk_custom_setting_behavior_value){
-            sys_get_le32(p), sys_get_le32(p + 4), sys_get_le32(p + 8)};
-        config->double_binding = (struct zmk_custom_setting_behavior_value){
-            sys_get_le32(p + 12), sys_get_le32(p + 16), sys_get_le32(p + 20)};
-        config->triple_binding = (struct zmk_custom_setting_behavior_value){
-            sys_get_le32(p + 24), sys_get_le32(p + 28), sys_get_le32(p + 32)};
-        return validate(config);
+        return decode_bindings(p, config);
     }
     return 0;
 }
@@ -543,135 +538,168 @@ static int migrate_legacy_config(uint32_t index, const struct zmk_runtime_tapdan
                                               ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST, NULL);
 }
 
-static int legacy_initialized(const zmk_event_t *event) {
-    ARG_UNUSED(event);
-    uint32_t highest_id_plus_one = 0;
-    bool saw_legacy = false;
-    /* Reserve all legacy IDs before importing any entry. If migration stops
-     * partway through (for example, because the pool is full), Create must
-     * never assign an ID that a keymap already uses for a legacy slot. */
-    for (uint32_t index = 0; index < COUNT; index++) {
-        struct zmk_custom_setting_value value;
-        int ret = zmk_custom_setting_read_array_by_key(ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID, "slots",
-                                                       index, &value);
-        if (ret == -ENOENT || (ret == 0 && value.size == 0)) {
-            continue;
+/* v3 used one raw array record per slot. Keep only the occupied indices
+ * during load, then read one record at a time after behavior IDs and the
+ * v4 keyspace are ready. Never write while the backend is enumerating. */
+#define LEGACY_PATH "custom_settings/" ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID "/slots"
+BUILD_ASSERT(COUNT <= 16);
+static struct {
+    uint32_t size;
+    uint16_t present;
+    uint16_t configured;
+    bool invalid;
+} legacy = {.size = COUNT};
+
+static int legacy_set(const char *key, size_t len, settings_read_cb read_cb, void *arg) {
+    if (!key) {
+        return -ENOENT;
+    }
+    if (strcmp(key, "_size") == 0) {
+        if (len != sizeof(legacy.size) || read_cb(arg, &legacy.size, len) != len ||
+            legacy.size > COUNT) {
+            legacy.invalid = true;
         }
-        if (ret < 0 || value.type != ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES ||
-            value.size != LEGACY_PACKED_SIZE || value.bytes_value[0] != 3) {
-            LOG_ERR("Invalid legacy tap dance slot %u", index);
-            return ZMK_EV_EVENT_BUBBLE;
-        }
-        if (sys_get_le32(value.bytes_value + 1) != 0) {
-            highest_id_plus_one = index + 1;
+        return 0;
+    }
+    char *end;
+    unsigned long slot = strtoul(key, &end, 10);
+    if (end == key || *end || slot >= COUNT) {
+        return -ENOENT;
+    }
+    if (!len) {
+        return 0;
+    }
+    uint8_t bytes[LEGACY_PACKED_SIZE];
+    if (len != sizeof(bytes) || read_cb(arg, bytes, len) != len || bytes[0] != 3) {
+        legacy.invalid = true;
+        return 0;
+    }
+    legacy.present |= BIT(slot);
+    if (sys_get_le32(bytes + 1)) {
+        legacy.configured |= BIT(slot);
+    }
+    return 0;
+}
+
+struct legacy_record {
+    int status;
+    struct zmk_runtime_tapdance_config config;
+};
+
+static int read_legacy(const char *key, size_t len, settings_read_cb read_cb, void *arg,
+                       void *param) {
+    if (key) {
+        return 0;
+    }
+    struct legacy_record *record = param;
+    uint8_t bytes[LEGACY_PACKED_SIZE];
+    if (len == sizeof(bytes) && read_cb(arg, bytes, len) == len && bytes[0] == 3) {
+        record->status = decode_bindings(bytes + 1, &record->config);
+    }
+    return 0;
+}
+
+static int reserve_ids(uint32_t configured) {
+    uint32_t next_id = find_msb_set(configured);
+    for (uint32_t i = 0; i < COUNT; i++) {
+        uint32_t id;
+        if (runtime_tapdances.slots[i].in_use &&
+            id_from_entry(&runtime_tapdances.slots[i].setting, &id) == 0) {
+            next_id = MAX(next_id, id + 1);
         }
     }
     struct zmk_custom_setting_value next;
-    int ret = zmk_custom_setting_read_by_key(ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID,
-                                             ZMK_RUNTIME_TAPDANCE_NEXT_ID_KEY, &next);
-    if (ret == 0 && next.type == ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32 && next.int32_value >= 0 &&
-        highest_id_plus_one > (uint32_t)next.int32_value) {
-        next.int32_value = highest_id_plus_one;
-        ret = zmk_custom_setting_write_by_key(ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID,
-                                              ZMK_RUNTIME_TAPDANCE_NEXT_ID_KEY, &next,
-                                              ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST);
-        if (ret < 0) {
-            LOG_ERR("Could not reserve legacy tap dance IDs: %d", ret);
-            return ZMK_EV_EVENT_BUBBLE;
-        }
+    int ret = zmk_custom_setting_read(&runtime_tapdance_next_id, &next);
+    if (ret < 0 || next_id > INT32_MAX) {
+        return ret < 0 ? ret : -ERANGE;
     }
-    for (uint32_t index = 0; index < COUNT; index++) {
-        struct zmk_custom_setting_value value;
-        ret = zmk_custom_setting_read_array_by_key(ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID, "slots",
-                                                   index, &value);
-        if (ret == -ENOENT || (ret == 0 && value.size == 0)) {
-            continue;
-        }
-        if (ret < 0 || value.type != ZMK_CUSTOM_SETTING_VALUE_TYPE_BYTES ||
-            value.size != LEGACY_PACKED_SIZE || value.bytes_value[0] != 3) {
-            LOG_ERR("Invalid legacy tap dance slot %u", index);
-            return ZMK_EV_EVENT_BUBBLE;
-        }
-        const uint8_t *p = value.bytes_value + 1;
-        struct zmk_runtime_tapdance_config config = {
-            .single_binding = {sys_get_le32(p), sys_get_le32(p + 4), sys_get_le32(p + 8)},
-            .double_binding = {sys_get_le32(p + 12), sys_get_le32(p + 16), sys_get_le32(p + 20)},
-            .triple_binding = {sys_get_le32(p + 24), sys_get_le32(p + 28), sys_get_le32(p + 32)},
-        };
-        if (validate(&config) < 0) {
-            LOG_ERR("Invalid legacy tap dance binding in slot %u", index);
-            return ZMK_EV_EVENT_BUBBLE;
-        }
-        if (!config.single_binding.behavior_id) {
-            continue;
-        }
-        ret = migrate_legacy_config(index, &config);
-        if (ret < 0) {
-            LOG_ERR("Legacy tap dance migration failed at slot %u: %d", index, ret);
-            return ZMK_EV_EVENT_BUBBLE;
-        }
-        saw_legacy = true;
-        highest_id_plus_one = index + 1;
+    if (next.int32_value >= 0 && next_id <= (uint32_t)next.int32_value) {
+        return 0;
     }
+    next.int32_value = next_id;
+    return zmk_custom_setting_write(&runtime_tapdance_next_id, &next,
+                                    ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST);
+}
+
+static int migrate_slots(void) {
+    if (legacy.invalid) {
+        return -EINVAL;
+    }
+    uint32_t active = legacy.present & BIT_MASK(legacy.size);
+    /* Reserve all IDs before the first write. A failed migration can be
+     * retried without Create stealing the ID of an unimported dance. */
+    int ret = reserve_ids(legacy.configured & active);
+    if (ret < 0 || !active) {
+        return ret;
+    }
+    char path[sizeof(LEGACY_PATH "/15")];
     for (uint32_t i = 0; i < COUNT; i++) {
-        if (!runtime_tapdances.slots[i].in_use) {
+        if (!(active & BIT(i))) {
             continue;
         }
-        uint32_t id;
-        if (id_from_entry(&runtime_tapdances.slots[i].setting, &id) == 0 &&
-            id + 1 > highest_id_plus_one) {
-            highest_id_plus_one = id + 1;
+        snprintf(path, sizeof(path), LEGACY_PATH "/%u", i);
+        struct legacy_record record = {.status = -ENOENT};
+        ret = settings_load_subtree_direct(path, read_legacy, &record);
+        if (ret < 0 || record.status < 0) {
+            return ret < 0 ? ret : record.status;
         }
-    }
-    ret = zmk_custom_setting_read_by_key(ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID,
-                                         ZMK_RUNTIME_TAPDANCE_NEXT_ID_KEY, &next);
-    if (ret == 0 && next.type == ZMK_CUSTOM_SETTING_VALUE_TYPE_INT32 && next.int32_value >= 0 &&
-        highest_id_plus_one > (uint32_t)next.int32_value) {
-        next.int32_value = highest_id_plus_one;
-        ret = zmk_custom_setting_write_by_key(ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID,
-                                              ZMK_RUNTIME_TAPDANCE_NEXT_ID_KEY, &next,
-                                              ZMK_CUSTOM_SETTING_WRITE_MODE_PERSIST);
-        if (ret < 0) {
-            LOG_ERR("Could not advance tap dance ID counter: %d", ret);
-            return ZMK_EV_EVENT_BUBBLE;
-        }
-    }
-    if (saw_legacy) {
-        const struct zmk_custom_setting *slots =
-            zmk_custom_setting_find(ZMK_RUNTIME_TAPDANCE_SUBSYSTEM_ID, "slots");
-        if (slots) {
-            ret = zmk_custom_setting_reset(slots);
+        if (record.config.single_binding.behavior_id) {
+            ret = migrate_legacy_config(i, &record.config);
             if (ret < 0) {
-                LOG_ERR("Could not erase migrated tap dance slots: %d", ret);
+                return ret;
             }
         }
     }
-    return ZMK_EV_EVENT_BUBBLE;
+    for (uint32_t i = 0; i < COUNT; i++) {
+        if (legacy.present & BIT(i)) {
+            snprintf(path, sizeof(path), LEGACY_PATH "/%u", i);
+            ret = settings_delete(path);
+            if (ret < 0 && ret != -ENOENT) {
+                return ret;
+            }
+        }
+    }
+    ret = settings_delete(LEGACY_PATH "/_size");
+    return ret == -ENOENT ? 0 : ret;
 }
-ZMK_LISTENER(runtime_tapdance_legacy_migration, legacy_initialized);
-ZMK_SUBSCRIPTION(runtime_tapdance_legacy_migration, zmk_custom_settings_initialized);
+
+static int legacy_commit(void) {
+    int ret = migrate_slots();
+    if (ret < 0) {
+        LOG_ERR("Legacy tap dance migration failed: %d", ret);
+    }
+    memset(&legacy, 0, sizeof(legacy));
+    legacy.size = COUNT;
+    /* A failed upgrade must not block unrelated settings at boot. */
+    return 0;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE_WITH_CPRIO(runtime_tapdance_legacy, LEGACY_PATH, NULL, legacy_set,
+                                          legacy_commit, NULL, 1);
 
 #if !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
 
+/* Retain the first press's bindings through release, even if Studio edits
+ * the slot. A decided sequence's tap count already identifies its action. */
 struct sequence {
-    bool active, pressed, decided, action_pressed;
-    uint8_t taps;
-    uint32_t slot, interval;
     int64_t deadline;
-    struct zmk_behavior_binding_event event;
     struct zmk_runtime_tapdance_config config;
-    struct zmk_custom_setting_behavior_value action;
+    uint32_t slot, position;
+    int layer;
+    uint16_t interval;
+    uint8_t taps, source;
+    bool active, pressed, decided, action_pressed;
 };
 static struct sequence sequences[CONFIG_ZMK_RUNTIME_TAPDANCE_MAX_ACTIVE];
 static void timer_handler(struct k_work *work);
 K_WORK_DELAYABLE_DEFINE(timer, timer_handler);
 
 static bool same_key(const struct sequence *seq, uint32_t position, uint8_t source) {
-    if (!seq->active || seq->event.position != position) {
+    if (!seq->active || seq->position != position) {
         return false;
     }
 #if IS_ENABLED(CONFIG_ZMK_SPLIT)
-    return seq->event.source == source;
+    return seq->source == source;
 #else
     ARG_UNUSED(source);
     return true;
@@ -689,21 +717,28 @@ static struct sequence *find_key(uint32_t position, uint8_t source) {
 
 static int invoke(struct sequence *seq, bool pressed, int64_t timestamp) {
     struct zmk_behavior_binding binding;
-    int ret = binding_from_value(&seq->action, &binding);
+    const struct zmk_custom_setting_behavior_value *action =
+        seq->taps == 3   ? &seq->config.triple_binding
+        : seq->taps == 2 ? &seq->config.double_binding
+                         : &seq->config.single_binding;
+    int ret = binding_from_value(action, &binding);
     if (ret < 0) {
         return ret;
     }
-    struct zmk_behavior_binding_event event = seq->event;
-    event.timestamp = timestamp;
+    struct zmk_behavior_binding_event event = {
+        .position = seq->position,
+        .layer = seq->layer,
+        .timestamp = timestamp,
+#if IS_ENABLED(CONFIG_ZMK_SPLIT)
+        .source = seq->source,
+#endif
+    };
     return zmk_behavior_invoke_binding(&binding, event, pressed);
 }
 
 static void finish(struct sequence *seq, int64_t timestamp) {
     seq->decided = true;
     seq->deadline = INT64_MAX;
-    seq->action = seq->taps == 3   ? seq->config.triple_binding
-                  : seq->taps == 2 ? seq->config.double_binding
-                                   : seq->config.single_binding;
     int ret = invoke(seq, true, timestamp);
     if (ret < 0) {
         LOG_WRN("Runtime tap dance action rejected: %d", ret);
@@ -790,7 +825,9 @@ int zmk_runtime_tapdance_pressed(uint32_t slot, struct zmk_behavior_binding_even
         *seq = (struct sequence){.active = true,
                                  .slot = slot,
                                  .interval = zmk_runtime_tapdance_timeout_ms(),
-                                 .event = event,
+                                 .position = event.position,
+                                 .source = source,
+                                 .layer = event.layer,
                                  .config = config};
     }
     if (!seq->pressed && !seq->decided) {
