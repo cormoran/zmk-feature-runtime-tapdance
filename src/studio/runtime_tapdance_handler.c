@@ -139,6 +139,10 @@ static bool dispatch_request(const zmk_custom_CallRequest *raw_request,
                              pb_callback_t *encode_response) {
     cormoran_runtime_tapdance_Response *resp = ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER_ALLOCATE(
         cormoran__runtime_tapdance, encode_response);
+    if (!resp) {
+        return false;
+    }
+
     cormoran_runtime_tapdance_Request req = cormoran_runtime_tapdance_Request_init_zero;
     pb_istream_t stream =
         pb_istream_from_buffer(raw_request->payload.bytes, raw_request->payload.size);

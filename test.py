@@ -220,6 +220,42 @@ class WestCommandsTests(unittest.TestCase):
                 f"{artifact} zmk.uf2 is missing in {artifact_dir}",
             )
 
+        self._check_ram(
+            self.BUILD_DIR / "runtime_tapdance_board_with_rpc" / "zephyr" / "zmk.elf"
+        )
+
+    def _check_ram(self, elf: Path):
+        nm = shutil.which("arm-zephyr-eabi-nm") or "nm"
+        symbols = subprocess.check_output([nm, "-S", str(elf)], text=True)
+        sizes = {
+            fields[-1]: int(fields[1], 16)
+            for line in symbols.splitlines()
+            if len(fields := line.split()) == 4
+        }
+        total = next(
+            int(row.split()[0], 16)
+            for row in symbols.splitlines()
+            if row.endswith(" _image_ram_size")
+        )
+        # 16 independent active sequences. Legacy slot values belong in flash.
+        self.assertNotIn("runtime_tapdance_legacy_slots_values", sizes)
+        limits = {"sequences": 16 * 64}
+        report = [
+            "### Runtime tapdance RAM on XIAO BLE with Studio",
+            f"Total RAM: {total:,} bytes",
+            "",
+            "| Symbol | Bytes | Budget |",
+            "| --- | ---: | ---: |",
+        ]
+        for name, limit in limits.items():
+            report.append(f"| `{name}` | {sizes.get(name, 'missing')} | {limit} |")
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a", encoding="utf-8") as out:
+                print("\n".join(report), file=out)
+        for name, limit in limits.items():
+            self.assertIn(name, sizes)
+            self.assertLessEqual(sizes[name], limit, name)
+
     def _test_strings_in_file(
         self, file_path: Path, expected_strings: list[str | NotFound], hint: str
     ):

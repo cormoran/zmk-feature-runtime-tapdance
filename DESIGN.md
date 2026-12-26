@@ -42,8 +42,9 @@ from Save/Discard. RX/TX buffers are at least 256 bytes; response storage is
 static. API version 2 in GetGlobal distinguishes this contract from the
 earlier Get/Set-only firmware.
 
-For existing saved slot settings, the legacy array stays registered only for
-boot migration. A configured slot `N` is copied into a named entry ID `N`
+At boot the legacy settings handler tracks the occupied slot indices.
+After the behavior table is ready it loads one record at a time.
+A configured slot `N` is copied into a named entry ID `N`
 before the legacy array is erased; the original `&rtd N` remains valid. The
 legacy data remains intact on a migration failure so the next boot retries.
 
